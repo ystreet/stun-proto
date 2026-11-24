@@ -35,6 +35,7 @@ fn server_unauthorized_response(
     server: &mut LongTermServerAuth,
     msg: &Message<'_>,
     client_addr: SocketAddr,
+    now: Instant,
 ) -> MessageWriteVec {
     let mut response = Message::builder_error(msg, MessageWriteVec::new());
     response
@@ -44,7 +45,7 @@ fn server_unauthorized_response(
         .add_attribute(&Realm::new(server.realm()).unwrap())
         .unwrap();
     response
-        .add_attribute(&Nonce::new(server.nonce_for_client(client_addr).unwrap()).unwrap())
+        .add_attribute(&Nonce::new(&server.nonce_for_client(client_addr, now)).unwrap())
         .unwrap();
     response
 }
@@ -53,9 +54,12 @@ fn server_authorized_response(
     server: &mut LongTermServerAuth,
     msg: &Message<'_>,
     client_addr: SocketAddr,
+    now: Instant,
 ) -> MessageWriteVec {
     let response = Message::builder_success(msg, MessageWriteVec::new());
-    server.sign_outgoing_message(response, client_addr).unwrap()
+    server
+        .sign_outgoing_message(response, client_addr, now)
+        .unwrap()
 }
 
 fn initial_auth(
@@ -75,7 +79,7 @@ fn initial_auth(
             .validate_incoming_message(&request, from, now),
         Err(e) if e.reason() == LongTermServerAuthErrorReason::Unauthorized
     ));
-    let response = server_unauthorized_response(server, &request, from).finish();
+    let response = server_unauthorized_response(server, &request, from, now).finish();
     let response = Message::from_bytes(&response).unwrap();
     assert!(matches!(
         client.validate_incoming_message(&response),
@@ -101,7 +105,7 @@ fn complete_auth(
             .unwrap(),
         LongTermServerValidation::Validated(IntegrityAlgorithm::Sha1)
     ));
-    let response = server_authorized_response(server, &request, from).finish();
+    let response = server_authorized_response(server, &request, from, now).finish();
     let response = Message::from_bytes(&response).unwrap();
     assert!(matches!(
         client.validate_incoming_message(&response),
@@ -242,7 +246,7 @@ fn bench_auth_long_term(c: &mut Criterion) {
         move |b, &software| {
             b.iter_batched(
                 || request(software),
-                |msg| unsafe { server.sign_outgoing_message_unchecked(msg, client_addr) },
+                |msg| unsafe { server.sign_outgoing_message_unchecked(msg, client_addr, now) },
                 BatchSize::SmallInput,
             )
         },
@@ -256,7 +260,7 @@ fn bench_auth_long_term(c: &mut Criterion) {
     complete_auth(&mut client, &mut server, client_addr, now, &software);
     let msg = request(&software);
     let msg = server
-        .sign_outgoing_message(msg, client_addr)
+        .sign_outgoing_message(msg, client_addr, now)
         .unwrap()
         .finish();
     group.bench_with_input("Client/Request/Software/Validate", &msg, move |b, msg| {

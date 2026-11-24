@@ -34,6 +34,8 @@ use tracing::{debug, trace, warn};
 
 use base64::prelude::*;
 use hashbrown::HashMap;
+use hmac::{HmacReset, KeyInit, Mac};
+use sha2::Sha256;
 use siphasher::sip::SipHasher;
 
 /// Authentication for short term credentials.
@@ -635,13 +637,6 @@ impl LongTermClientAuth {
 }
 
 #[derive(Debug)]
-struct ClientNonce {
-    expires_at: Instant,
-    value: String,
-    password_algorithms: smallvec::SmallVec<[PasswordAlgorithmValue; 2]>,
-}
-
-#[derive(Debug)]
 struct ClientAuth {
     credentials: LongTermCredentials,
     keys: HashMap<IntegrityAlgorithm, IntegrityKey, RandomState>,
@@ -658,6 +653,11 @@ static MINIMUM_NONCE_EXPIRY_DURATION: Duration = Duration::from_secs(30);
 static DEFAULT_NONCE_EXPIRY_DURATION: Duration = Duration::from_secs(3600);
 
 /// Authentication for long term credentials.
+///
+/// # Nonce security
+///
+/// Nonces are stateless, derived per client address and a time bucket from a locally generated
+/// secret.
 #[derive(Debug)]
 pub struct LongTermServerAuth {
     realm: String,
@@ -671,9 +671,11 @@ pub struct LongTermServerAuth {
 
 #[derive(Debug)]
 struct LongTermNonce {
+    nonce_hmac: HmacReset<Sha256>,
     generate_config: NonceConfiguration,
     nonce_expiry_duration: Duration,
-    nonces: HashMap<SocketAddr, ClientNonce, RandomState>,
+    // how many expires have occurred
+    nonce_generation: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -683,23 +685,7 @@ struct NonceConfiguration {
 }
 
 impl NonceConfiguration {
-    fn generate_random_nonce_string() -> String {
-        #[cfg(not(feature = "std"))]
-        {
-            use rand::RngExt;
-            let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
-            String::from_iter((0..16).map(|_| rng.sample(rand::distr::Alphanumeric) as char))
-        }
-        #[cfg(feature = "std")]
-        {
-            use rand::RngExt;
-            let mut rng = rand::rng();
-            String::from_iter((0..16).map(|_| rng.sample(rand::distr::Alphanumeric) as char))
-        }
-    }
-
-    fn generate_nonce(&self) -> String {
-        let random_string = Self::generate_random_nonce_string();
+    fn security(&self) -> NonceSecurityBits {
         let mut security = NonceSecurityBits::default();
         if self
             .supported_integrity
@@ -711,35 +697,84 @@ impl NonceConfiguration {
         if self.anonymous_username.possible() {
             security.set_username_anonymity(true);
         }
-        if security.required() {
-            let mut ret = security.as_string();
-            ret.push_str(&random_string);
-            ret
-        } else {
-            random_string
-        }
+        security
     }
 }
 
 impl LongTermNonce {
-    fn validate_nonce(&mut self, from: SocketAddr, now: Instant) -> &mut ClientNonce {
-        let nonce_expiry_duration = self.nonce_expiry_duration;
-        let nonce_data = self.nonces.entry(from).or_insert_with(|| ClientNonce {
-            expires_at: now + self.nonce_expiry_duration,
-            value: self.generate_config.generate_nonce(),
-            password_algorithms: smallvec::SmallVec::new(),
-        });
-        if nonce_data.expires_at < now {
-            nonce_data.value = self.generate_config.generate_nonce();
-            nonce_data.expires_at = now + nonce_expiry_duration;
+    /// Derive the stateless nonce for a particular client address and time.
+    ///
+    /// The nonce is `base64_url_nopad(HMAC-SHA256(secret, message)[..16])`
+    /// where the message is the protocol prefix, address family, IP octets, port (big
+    /// endian) and the nonce rotation bucket that `now` falls into. The nonce is only
+    /// valid while the same bucket is in effect.
+    fn nonce_for(&mut self, addr: SocketAddr, now: Instant) -> String {
+        let period = now.as_nanos() / self.nonce_expiry_duration.as_nanos() as i64;
+
+        if self
+            .nonce_generation
+            .is_none_or(|generation| period.wrapping_sub(generation) > 0)
+        {
+            self.nonce_hmac =
+                HmacReset::<Sha256>::new_from_slice(&new_nonce_secret()).expect("valid hmac key");
+            self.nonce_generation = Some(period);
         }
-        nonce_data
+
+        match addr {
+            SocketAddr::V4(addr) => {
+                self.nonce_hmac.update(&[0]);
+                self.nonce_hmac.update(&addr.ip().octets());
+            }
+            SocketAddr::V6(addr) => {
+                self.nonce_hmac.update(&[1]);
+                self.nonce_hmac.update(&addr.ip().octets());
+            }
+        }
+        self.nonce_hmac.update(&addr.port().to_be_bytes());
+        self.nonce_hmac.update(&period.to_be_bytes());
+        let hash = self.nonce_hmac.finalize_reset().into_bytes();
+
+        let hash = BASE64_URL_SAFE_NO_PAD.encode(&hash.as_slice()[..16]);
+        let security = self.generate_config.security();
+        if security.required() {
+            let mut nonce = security.as_string();
+            nonce.push_str(&hash);
+            nonce
+        } else {
+            hash
+        }
+    }
+
+    /// The constant number of characters a generated nonce has for this configuration.
+    fn nonce_len(&self) -> usize {
+        let hash_len = base64::encoded_len(16, false).expect("valid encoded length");
+        let security = self.generate_config.security();
+        if security.required() {
+            LONG_TERM_RFC8489_NONCE_COOKIE.len() + 4 + hash_len
+        } else {
+            hash_len
+        }
     }
 }
 
 struct RandomState {
     k0: u64,
     k1: u64,
+}
+
+fn new_nonce_secret() -> [u8; 32] {
+    #[cfg(not(feature = "std"))]
+    {
+        use rand::RngExt;
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
+        rng.random()
+    }
+    #[cfg(feature = "std")]
+    {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        rng.random()
+    }
 }
 
 fn new_hashmap_keys() -> (u64, u64) {
@@ -864,12 +899,14 @@ impl LongTermServerAuth {
         Self {
             realm: realm.clone(),
             nonces: LongTermNonce {
+                nonce_hmac: HmacReset::<Sha256>::new_from_slice(&new_nonce_secret())
+                    .expect("valid hmac key"),
                 generate_config: NonceConfiguration {
                     supported_integrity: smallvec::SmallVec::from_iter([IntegrityAlgorithm::Sha1]),
                     anonymous_username: Feature::default(),
                 },
                 nonce_expiry_duration: DEFAULT_NONCE_EXPIRY_DURATION,
-                nonces: new_hash(),
+                nonce_generation: Some(0),
             },
             user_hash: new_hash(),
             users: new_hash(),
@@ -923,6 +960,20 @@ impl LongTermServerAuth {
     /// The supported integrity algorithms used.
     pub fn supported_integrity(&self) -> &[IntegrityAlgorithm] {
         &self.nonces.generate_config.supported_integrity
+    }
+
+    /// The supported integrity algorithms expressed as the [`PasswordAlgorithmValue`]s sent in
+    /// the `PasswordAlgorithms` attribute.
+    fn supported_integrity_values(&self) -> smallvec::SmallVec<[PasswordAlgorithmValue; 2]> {
+        self.nonces
+            .generate_config
+            .supported_integrity
+            .iter()
+            .map(|algo| match algo {
+                IntegrityAlgorithm::Sha1 => PasswordAlgorithmValue::MD5,
+                IntegrityAlgorithm::Sha256 => PasswordAlgorithmValue::SHA256,
+            })
+            .collect()
     }
 
     /// Add a supported integrity algorithms that will be used.
@@ -993,60 +1044,61 @@ impl LongTermServerAuth {
         self.users.remove(user);
     }
 
-    /// Set the amount of time that nonces are valid for.
+    /// Set the nonce rotation period.
+    ///
+    /// A nonce is only valid for the rotation period during which it was generated. Changing the
+    /// period may invalidate all in-flight nonces and force clients to re-authenticate.
     pub fn set_nonce_expiry_duration(&mut self, expiry_duration: Duration) {
         if expiry_duration < MINIMUM_NONCE_EXPIRY_DURATION {
             panic!(
                 "Attempted to set a nonce expiry duration ({expiry_duration:?}) of less than the allowed minimum ({MINIMUM_NONCE_EXPIRY_DURATION:?})"
             );
         }
-        self.nonces.nonce_expiry_duration = expiry_duration;
+        if expiry_duration != self.nonces.nonce_expiry_duration {
+            self.nonces.nonce_expiry_duration = expiry_duration;
+            self.nonces.nonce_generation = None;
+        }
     }
 
-    /// Return the currently configured nonce for a particular client.
-    pub fn nonce_for_client(&self, client: SocketAddr) -> Option<&str> {
-        self.nonces
-            .nonces
-            .get(&client)
-            .map(|nonce| nonce.value.deref())
+    /// Return the currently valid nonce for a particular client address.
+    ///
+    /// The nonce is stateless and derived from the client address and `now`, so it can be
+    /// computed for any address. The generated nonce is only valid until the current nonce
+    /// rotation period elapses.
+    pub fn nonce_for_client(&mut self, client: SocketAddr, now: Instant) -> String {
+        self.nonces.nonce_for(client, now)
     }
 
     /// Number of bytes required to successfully add message integrity to an outgoing message.
     pub fn message_signature_bytes(&self, to: SocketAddr, is_request: bool) -> usize {
-        if let Some(nonce_len) = self
-            .nonces
-            .nonces
+        let nonce_len = 4 + pad_attribute_len(self.nonces.nonce_len());
+        let user_algo_len = self
+            .clients
             .get(&to)
-            .map(|nonce| 4 + pad_attribute_len(nonce.value.len()))
-        {
-            let user_algo_len = self
-                .clients
-                .get(&to)
-                .map(|(_user, algo)| bytes_for_integrity(*algo))
-                .unwrap_or_default();
-            if is_request {
-                user_algo_len
-            } else {
-                nonce_len + user_algo_len + 4 + pad_attribute_len(self.realm.len())
-            }
+            .map(|(_user, algo)| bytes_for_integrity(*algo))
+            .unwrap_or_default();
+        if is_request {
+            user_algo_len
         } else {
-            0
+            nonce_len + user_algo_len + 4 + pad_attribute_len(self.realm.len())
         }
     }
 
     /// Sign an outgoing STUN message.
-    #[tracing::instrument(name = "server_sign_outgoing_message", skip(self, msg), err(Debug))]
+    #[tracing::instrument(
+        name = "server_sign_outgoing_message",
+        skip(self, msg, now),
+        err(Debug)
+    )]
     pub fn sign_outgoing_message<W: MessageWrite>(
         &mut self,
         mut msg: W,
         to: SocketAddr,
+        now: Instant,
     ) -> Result<W, StunWriteError> {
-        // this is an address we have received data from succesfully and generated a nonce.
-        let Some(nonce) = self.nonces.nonces.get_mut(&to) else {
-            return Ok(msg);
-        };
+        let nonce_value = self.nonces.nonce_for(to, now);
         if msg.is_response() {
-            msg.add_attribute(&Nonce::new(&nonce.value)?)?;
+            msg.add_attribute(&Nonce::new(&nonce_value)?)?;
             msg.add_attribute(&Realm::new(&self.realm)?)?;
         }
         if let Some((user, algo)) = self.clients.get(&to) {
@@ -1066,18 +1118,7 @@ impl LongTermServerAuth {
             }
             msg.add_message_integrity_with_key(key, *algo)?;
         } else if msg.is_response() {
-            let algos = self
-                .nonces
-                .generate_config
-                .supported_integrity
-                .iter()
-                .map(|algo| match algo {
-                    IntegrityAlgorithm::Sha1 => PasswordAlgorithmValue::MD5,
-                    IntegrityAlgorithm::Sha256 => PasswordAlgorithmValue::SHA256,
-                })
-                .collect::<smallvec::SmallVec<_>>();
-            msg.add_attribute(&PasswordAlgorithms::new(&algos))?;
-            nonce.password_algorithms = algos;
+            msg.add_attribute(&PasswordAlgorithms::new(&self.supported_integrity_values()))?;
         }
         Ok(msg)
     }
@@ -1092,18 +1133,16 @@ impl LongTermServerAuth {
     /// 2. That another integrity algorithm attribute has not already been added to the message.
     /// 3. That the [`Fingerprint`](crate::types::attribute::Fingerprint) attribute has not been
     ///    added to the message.
-    #[tracing::instrument(name = "server_sign_outgoing_message", skip(self, msg))]
+    #[tracing::instrument(name = "server_sign_outgoing_message", skip(self, msg, now))]
     pub unsafe fn sign_outgoing_message_unchecked<W: MessageWrite>(
         &mut self,
         mut msg: W,
         to: SocketAddr,
+        now: Instant,
     ) -> W {
-        // this is an address we have received data from succesfully and generated a nonce.
-        let Some(nonce) = self.nonces.nonces.get_mut(&to) else {
-            return msg;
-        };
+        let nonce_value = self.nonces.nonce_for(to, now);
         if msg.is_response() {
-            msg.add_attribute(&Nonce::new(&nonce.value).unwrap())
+            msg.add_attribute(&Nonce::new(&nonce_value).unwrap())
                 .unwrap();
             msg.add_attribute(&Realm::new(&self.realm).unwrap())
                 .unwrap();
@@ -1122,18 +1161,8 @@ impl LongTermServerAuth {
             }
             unsafe { msg.add_message_integrity_with_key_unchecked(key, *algo) };
         } else if msg.is_response() {
-            let algos = self
-                .nonces
-                .generate_config
-                .supported_integrity
-                .iter()
-                .map(|algo| match algo {
-                    IntegrityAlgorithm::Sha1 => PasswordAlgorithmValue::MD5,
-                    IntegrityAlgorithm::Sha256 => PasswordAlgorithmValue::SHA256,
-                })
-                .collect::<smallvec::SmallVec<_>>();
-            msg.add_attribute(&PasswordAlgorithms::new(&algos)).unwrap();
-            nonce.password_algorithms = algos;
+            msg.add_attribute(&PasswordAlgorithms::new(&self.supported_integrity_values()))
+                .unwrap();
         }
         msg
     }
@@ -1207,11 +1236,8 @@ impl LongTermServerAuth {
                 //      provider of the STUN server.  The response MUST include a NONCE,
                 //      selected by the server.  The response SHOULD NOT contain a
                 //      USERNAME or MESSAGE-INTEGRITY attribute.
-                let nonce_value = self.nonces.validate_nonce(from, now);
-                trace!(
-                    "no message-integrity, returning unauthorized with nonce: {}",
-                    nonce_value.value
-                );
+                // The NONCE is added later when the error response is signed.
+                trace!("no message-integrity, returning unauthorized");
                 return Err(LongTermServerAuthError {
                     reason: LongTermServerAuthErrorReason::Unauthorized,
                     integrity: None,
@@ -1245,7 +1271,7 @@ impl LongTermServerAuth {
                 });
             };
 
-            let nonce_value = self.nonces.validate_nonce(from, now);
+            let nonce_value = self.nonces.nonce_for(from, now);
             let password_algo = if let Some(security) = NonceSecurityBits::from_nonce(nonce.nonce())
             {
                 // o  If the NONCE attribute starts with the "nonce cookie" with the
@@ -1266,7 +1292,10 @@ impl LongTermServerAuth {
                                 integrity: None,
                             });
                         }
-                        if algos.algorithms() != nonce_value.password_algorithms.as_ref() {
+                        // The stored per-nonce value is gone; compare against the currently
+                        // supported algorithms. Changing the supported algorithms mid-flight
+                        // makes in-flight clients receive a Bad Request.
+                        if algos.algorithms() != self.supported_integrity_values().as_slice() {
                             return Err(LongTermServerAuthError {
                                 reason: LongTermServerAuthErrorReason::BadRequest,
                                 integrity: None,
@@ -1297,8 +1326,8 @@ impl LongTermServerAuth {
             //      USERNAME or MESSAGE-INTEGRITY attribute.  Servers can invalidate
             //      nonces in order to provide additional security.  See Section 4.3
             //      of [RFC2617] for guidelines.
-            if nonce_value.value != nonce.nonce() {
-                if let Some(security) = NonceSecurityBits::from_nonce(&nonce_value.value) {
+            if nonce_value != nonce.nonce() {
+                if let Some(security) = NonceSecurityBits::from_nonce(&nonce_value) {
                     if let Some(request_security) = NonceSecurityBits::from_nonce(nonce.nonce()) {
                         if security != request_security {
                             // something is in the middle modifying nonces. This is problematic.
@@ -1309,7 +1338,7 @@ impl LongTermServerAuth {
                         }
                     }
                 }
-                trace!("stale nonce {} vs {}", nonce_value.value, nonce.nonce());
+                trace!("stale nonce {nonce_value} vs {}", nonce.nonce());
                 return Err(LongTermServerAuthError {
                     reason: LongTermServerAuthErrorReason::StaleNonce,
                     integrity: None,
@@ -1471,17 +1500,18 @@ mod tests {
         auth: &mut LongTermServerAuth,
         write: B,
         client_addr: SocketAddr,
+        now: Instant,
     ) -> B {
         let orig = dup_message_write(&write);
         let unchecked = dup_message_write(&write);
         let unchecked =
-            unsafe { auth.sign_outgoing_message_unchecked(unchecked, client_addr) }.finish();
+            unsafe { auth.sign_outgoing_message_unchecked(unchecked, client_addr, now) }.finish();
         let orig = auth
-            .sign_outgoing_message(orig, client_addr)
+            .sign_outgoing_message(orig, client_addr, now)
             .unwrap()
             .finish();
         assert_eq!(orig, unchecked);
-        auth.sign_outgoing_message(write, client_addr).unwrap()
+        auth.sign_outgoing_message(write, client_addr, now).unwrap()
     }
 
     #[test]
@@ -1615,8 +1645,9 @@ mod tests {
         let mut auth = LongTermServerAuth::new("realm".to_string());
         let credentials = LongTermCredentials::new("user".to_string(), "password".to_string());
         auth.add_user(credentials.clone());
-        // no negotiation with a client yet so cannot currently sign messages
-        assert_eq!(auth.message_signature_bytes(client_addr, false), 0);
+        // no client has been authenticated yet so no request integrity, but responses always
+        // carry a nonce and realm
+        assert_eq!(auth.message_signature_bytes(client_addr, false), 52);
         assert_eq!(auth.message_signature_bytes(client_addr, true), 0);
         auth.add_supported_integrity(IntegrityAlgorithm::Sha256);
         assert_eq!(
@@ -1633,7 +1664,7 @@ mod tests {
         assert_eq!(auth.anonymous_username(), Feature::Auto);
 
         let msg = Message::builder_request(BINDING, MessageWriteVec::new());
-        let request = long_term_server_sign(&mut auth, msg, client_addr);
+        let request = long_term_server_sign(&mut auth, msg, client_addr, now);
 
         let request = Message::from_bytes(&request).unwrap();
         assert!(msg_has_no_auth(&request));
@@ -1709,7 +1740,7 @@ mod tests {
             ));
             let response = server_unauthorized_response(&msg);
             let response =
-                long_term_server_sign(&mut self.server, response, self.client_addr).finish();
+                long_term_server_sign(&mut self.server, response, self.client_addr, now).finish();
             let response = Message::from_bytes(&response).unwrap();
             self.client.validate_incoming_message(&response)
         }
@@ -1731,12 +1762,16 @@ mod tests {
 
             let response = Message::builder_success(&msg, MessageWriteVec::new());
             let response =
-                long_term_server_sign(&mut self.server, response, self.client_addr).finish();
+                long_term_server_sign(&mut self.server, response, self.client_addr, now).finish();
             let response = Message::from_bytes(&response).unwrap();
             self.client.validate_incoming_message(&response)
         }
 
-        fn server_generate_stale_nonce(&self, msg: &Message<'_>) -> MessageWriteVec {
+        fn server_generate_stale_nonce(
+            &mut self,
+            msg: &Message<'_>,
+            now: Instant,
+        ) -> MessageWriteVec {
             let mut response = Message::builder_error(msg, MessageWriteVec::new());
             response
                 .add_attribute(&ErrorCode::builder(ErrorCode::STALE_NONCE).build().unwrap())
@@ -1746,7 +1781,7 @@ mod tests {
                 .unwrap();
             response
                 .add_attribute(
-                    &Nonce::new(self.server.nonce_for_client(self.client_addr).unwrap()).unwrap(),
+                    &Nonce::new(&self.server.nonce_for_client(self.client_addr, now)).unwrap(),
                 )
                 .unwrap();
             response
@@ -1788,7 +1823,7 @@ mod tests {
         );
         assert_eq!(
             test.server.message_signature_bytes(test.client_addr, false),
-            56
+            64
         );
     }
 
@@ -1816,7 +1851,7 @@ mod tests {
         );
         assert_eq!(
             test.server.message_signature_bytes(test.client_addr, false),
-            72
+            76
         );
     }
 
@@ -1848,7 +1883,7 @@ mod tests {
         );
         assert_eq!(
             test.server.message_signature_bytes(test.client_addr, false),
-            84
+            88
         );
     }
 
@@ -2045,7 +2080,7 @@ mod tests {
                 integrity: None,
             })
         ));
-        let response = test.server_generate_stale_nonce(&msg).finish();
+        let response = test.server_generate_stale_nonce(&msg, now).finish();
         let response = Message::from_bytes(&response).unwrap();
         assert!(matches!(
             test.client.validate_incoming_message(&response),
@@ -2084,7 +2119,8 @@ mod tests {
             }
             if atype != Nonce::TYPE {
                 msg.add_attribute(
-                    &Nonce::new(test.server.nonce_for_client(test.client_addr).unwrap()).unwrap(),
+                    &Nonce::new(test.server.nonce_for_client(test.client_addr, now).as_str())
+                        .unwrap(),
                 )
                 .unwrap();
             }
@@ -2145,7 +2181,7 @@ mod tests {
             if atype != Nonce::TYPE {
                 response
                     .add_attribute(
-                        &Nonce::new(test.server.nonce_for_client(test.client_addr).unwrap())
+                        &Nonce::new(test.server.nonce_for_client(test.client_addr, now).as_str())
                             .unwrap(),
                     )
                     .unwrap();
@@ -2186,7 +2222,7 @@ mod tests {
         response
             .add_attribute(&ErrorCode::builder(ErrorCode::BAD_REQUEST).build().unwrap())
             .unwrap();
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr);
+        let response = long_term_server_sign(&mut test.server, response, test.client_addr, now);
         let response = Message::from_bytes(&response).unwrap();
         assert!(matches!(
             test.client.validate_incoming_message(&response),
@@ -2301,7 +2337,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr);
+        let response = long_term_server_sign(&mut test.server, response, test.client_addr, now);
         let response = Message::from_bytes(&response).unwrap();
         assert!(matches!(
             test.client.validate_incoming_message(&response),
@@ -2366,7 +2402,7 @@ mod tests {
             TransactionId::generate(),
             MessageWriteVec::new(),
         );
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr);
+        let response = long_term_server_sign(&mut test.server, response, test.client_addr, now);
         let response = Message::from_bytes(&response).unwrap();
         assert!(matches!(
             test.client.validate_incoming_message(&response),
@@ -2405,7 +2441,7 @@ mod tests {
         ));
 
         let response = server_unauthorized_response(&msg);
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr);
+        let response = long_term_server_sign(&mut test.server, response, test.client_addr, now);
         let response = Message::from_bytes(&response).unwrap();
         assert!(matches!(
             test.client.validate_incoming_message(&response),
@@ -2470,7 +2506,7 @@ mod tests {
         ));
 
         let response = server_unauthorized_response(&msg);
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr);
+        let response = long_term_server_sign(&mut test.server, response, test.client_addr, now);
         let response = Message::from_bytes(&response).unwrap();
         assert!(matches!(
             test.client.validate_incoming_message(&response),
@@ -2551,7 +2587,7 @@ mod tests {
         ));
 
         let request = Message::builder_request(BINDING, MessageWriteVec::new());
-        let request = long_term_server_sign(&mut test.server, request, test.client_addr);
+        let request = long_term_server_sign(&mut test.server, request, test.client_addr, now);
         let request = request.finish();
         let request = Message::from_bytes(&request).unwrap();
         trace!("sending request to client {request}");
@@ -2594,7 +2630,7 @@ mod tests {
             })
         ));
         let response = server_unauthorized_response(&msg);
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr);
+        let response = long_term_server_sign(&mut test.server, response, test.client_addr, now);
         let response = Message::from_bytes(&response).unwrap();
         let response = modify_response(&response);
         let response = Message::from_bytes(&response).unwrap();
@@ -2707,7 +2743,8 @@ mod tests {
             })
         ));
         let response = server_unauthorized_response(&msg);
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr).finish();
+        let response =
+            long_term_server_sign(&mut test.server, response, test.client_addr, now).finish();
         let response = Message::from_bytes(&response).unwrap();
         let response = modify_response(&response);
         let response = Message::from_bytes(&response).unwrap();
@@ -2768,7 +2805,8 @@ mod tests {
             })
         ));
         let response = server_unauthorized_response(&msg);
-        let response = long_term_server_sign(&mut test.server, response, test.client_addr).finish();
+        let response =
+            long_term_server_sign(&mut test.server, response, test.client_addr, now).finish();
         let response = Message::from_bytes(&response).unwrap();
         let mut new_response = Message::builder(
             response.get_type(),
@@ -2898,5 +2936,125 @@ mod tests {
             let bytes = LONG_TERM_RFC8489_NONCE_COOKIE.to_string() + security;
             assert!(NonceSecurityBits::from_nonce(&bytes).is_none());
         }
+    }
+
+    #[test]
+    fn long_term_server_nonce_for_client_stateless() {
+        let _log = crate::tests::test_init_log();
+        let client_addr = "10.0.0.1:12345".parse().unwrap();
+        let other_addr = "10.0.0.2:12345".parse().unwrap();
+        let now = Instant::ZERO;
+
+        // works for an address the server has never seen, deterministic for the same
+        // (address, now), and different per address and per rotation period
+        let mut auth = LongTermServerAuth::new("realm".to_string());
+        let nonce = auth.nonce_for_client(client_addr, now);
+        assert!(!nonce.is_empty());
+        assert_eq!(nonce, auth.nonce_for_client(client_addr, now));
+        assert_ne!(nonce, auth.nonce_for_client(other_addr, now));
+        assert_ne!(
+            nonce,
+            auth.nonce_for_client(client_addr, now + DEFAULT_NONCE_EXPIRY_DURATION)
+        );
+    }
+
+    #[test]
+    fn long_term_server_sign_never_seen_address_has_nonce() {
+        let _log = crate::tests::test_init_log();
+        let client_addr = "10.0.0.1:12345".parse().unwrap();
+        let now = Instant::ZERO;
+
+        let mut server = LongTermServerAuth::new("realm".to_string());
+        let request = Message::builder_request(BINDING, MessageWriteVec::new());
+        let request = request.finish();
+        let request = Message::from_bytes(&request).unwrap();
+        let mut response = Message::builder_error(&request, MessageWriteVec::new());
+        response
+            .add_attribute(&ErrorCode::builder(ErrorCode::UNAUTHORIZED).build().unwrap())
+            .unwrap();
+        let response = server
+            .sign_outgoing_message(response, client_addr, now)
+            .unwrap()
+            .finish();
+        let response = Message::from_bytes(&response).unwrap();
+        assert_eq!(
+            response.attribute::<Nonce>().unwrap().nonce(),
+            server.nonce_for_client(client_addr, now)
+        );
+        assert_eq!(
+            response.attribute::<Realm>().unwrap().realm(),
+            server.realm()
+        );
+    }
+
+    #[test]
+    fn long_term_server_nonce_period_rollover_stale() {
+        let _log = crate::tests::test_init_log();
+
+        let mut test = LongTermTest::new();
+        test.server
+            .set_nonce_expiry_duration(MINIMUM_NONCE_EXPIRY_DURATION);
+        // a nonce issued at the end of a rotation peried
+        let now = Instant::ZERO + MINIMUM_NONCE_EXPIRY_DURATION - Duration::from_secs(1);
+        assert!(matches!(
+            test.initial_auth(now),
+            Ok(LongTermClientValidation::ResendRequest(None))
+        ));
+        assert!(matches!(
+            test.full_auth(now, IntegrityAlgorithm::Sha1),
+            Ok(LongTermClientValidation::Validated(
+                IntegrityAlgorithm::Sha1
+            ))
+        ));
+        // stops working once the next bucket starts
+        let msg = Message::builder_request(BINDING, MessageWriteVec::new());
+        let msg = long_term_client_sign(&mut test.client, msg);
+        let msg = Message::from_bytes(&msg).unwrap();
+        assert!(!msg_has_no_auth(&msg));
+        let now = Instant::ZERO + MINIMUM_NONCE_EXPIRY_DURATION;
+        assert!(matches!(
+            test.server
+                .validate_incoming_message(&msg, test.client_addr, now,),
+            Err(LongTermServerAuthError {
+                reason: LongTermServerAuthErrorReason::StaleNonce,
+                integrity: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn long_term_server_nonce_reset_after_nonce_expiry_change() {
+        let _log = crate::tests::test_init_log();
+
+        let mut test = LongTermTest::new();
+        test.server
+            .set_nonce_expiry_duration(2 * MINIMUM_NONCE_EXPIRY_DURATION);
+        let now = Instant::ZERO;
+        assert!(matches!(
+            test.initial_auth(now),
+            Ok(LongTermClientValidation::ResendRequest(None))
+        ));
+        assert!(matches!(
+            test.full_auth(now, IntegrityAlgorithm::Sha1),
+            Ok(LongTermClientValidation::Validated(
+                IntegrityAlgorithm::Sha1
+            ))
+        ));
+        // stops working if the nonce expiry value changes even if the time is within the previous
+        // nonce expiry window.
+        test.server
+            .set_nonce_expiry_duration(MINIMUM_NONCE_EXPIRY_DURATION);
+        let msg = Message::builder_request(BINDING, MessageWriteVec::new());
+        let msg = long_term_client_sign(&mut test.client, msg);
+        let msg = Message::from_bytes(&msg).unwrap();
+        assert!(!msg_has_no_auth(&msg));
+        assert!(matches!(
+            test.server
+                .validate_incoming_message(&msg, test.client_addr, now),
+            Err(LongTermServerAuthError {
+                reason: LongTermServerAuthErrorReason::StaleNonce,
+                integrity: None,
+            })
+        ));
     }
 }
