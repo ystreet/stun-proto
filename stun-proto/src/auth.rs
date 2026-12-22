@@ -273,7 +273,7 @@ impl NonceSecurityBits {
         }
         let mut bytes = [0; 3];
         let len = BASE64_STANDARD
-            .decode_slice(&security[..4], &mut bytes)
+            .decode_slice(security.get(..4)?, &mut bytes)
             .ok()?;
         if len != 3 {
             return None;
@@ -2884,5 +2884,19 @@ mod tests {
                 IntegrityAlgorithm::Sha1
             ))
         ));
+    }
+
+    #[test]
+    fn nonce_security_utf8_boundary() {
+        let _log = crate::tests::test_init_log();
+
+        let base64 = "AAAéAAA";
+        for offset in 0..base64.len() - 4 {
+            trace!("offset {offset}");
+            let security = &base64[offset..];
+            trace!("security {security}");
+            let bytes = LONG_TERM_RFC8489_NONCE_COOKIE.to_string() + security;
+            assert!(NonceSecurityBits::from_nonce(&bytes).is_none());
+        }
     }
 }
