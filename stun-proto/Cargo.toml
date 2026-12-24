@@ -1,7 +1,7 @@
 [package]
 name = "stun-proto"
 description = "STUN protocol in a sans-IO fashion"
-version.workspace = true
+version = "3.0.0"
 authors = ["Matthew Waters <matthew@centricular.com>"]
 license = "MIT OR Apache-2.0"
 keywords = ["STUN"]
